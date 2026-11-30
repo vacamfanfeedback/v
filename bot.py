@@ -155,6 +155,11 @@ class DB:
         self.lock = threading.Lock()
         with self.lock:
             self.c.executescript(SCHEMA)
+            for col in ("app_id INTEGER", "token TEXT", "token_at REAL"):      # added in a later version
+                try:
+                    self.c.execute(f"ALTER TABLE invoices ADD COLUMN {col}")
+                except sqlite3.OperationalError:
+                    pass
             self.c.commit()
 
     def run(self, sql, args=()):
@@ -844,7 +849,13 @@ class VexaBot(discord.Client):
         self.add_view(CardView(self))
         self.add_view(PanelView(self))
         self.add_view(RequestView(self))
-        await self.tree.sync()
+        synced = await self.tree.sync()
+        log.info("Discord accepted %d commands", len(synced))
+        for c in self.tree.get_commands():
+            ctx, inst = c.allowed_contexts, c.allowed_installs
+            log.info("Command /%s | DMs and group chats: %s | installable on your account: %s", c.name,
+                     "yes" if ctx and ctx.dm_channel and ctx.private_channel else "NO",
+                     "yes" if inst and inst.user else "NO")
         self.poll.start()
         self.expirer.start()
 
@@ -853,6 +864,10 @@ class VexaBot(discord.Client):
             log.warning("The bot is not in the access server (%s). Add it there so access checks can work.", HUB_ID)
         self.load_server_emojis()
         log.info("Logged in as %s  |  emojis loaded: %d", self.user, len(CUSTOM))
+        log.info("INSTALL ON YOUR ACCOUNT (DMs): https://discord.com/oauth2/authorize?client_id=%s&integration_type=1&scope=applications.commands",
+                 self.application_id)
+        log.info("INSTALL IN A SERVER: https://discord.com/oauth2/authorize?client_id=%s&integration_type=0&scope=bot+applications.commands",
+                 self.application_id)
 
     # -- access --
     async def in_hub(self, uid: int) -> bool:
@@ -913,25 +928,42 @@ class VexaBot(discord.Client):
     async def _channel(self, cid):
         return self.get_channel(cid) or await self.fetch_channel(cid)
 
-    async def refresh_message(self, inv):
+    async def refresh_message(self, inv) -> bool:
+        """Redraw an invoice card. Returns False if it couldn't be edited."""
         if not inv or not inv["message_id"]:
-            return
+            return False
         try:
             msg = await (await self._channel(inv["channel_id"])).fetch_message(inv["message_id"])
             await msg.edit(view=CardView(self, inv))
+            return True
         except (discord.HTTPException, AttributeError):
-            log.warning("Could not edit card %s", inv["ref"])
+            pass
+        # The bot isn't in this channel (DM / group chat / app installed on a person). Discord only allows
+        # editing through the command's token, which works for 15 minutes.
+        if inv.get("token") and time.time() - (inv.get("token_at") or 0) < 14 * 60:
+            try:
+                wh = discord.Webhook.partial(inv["app_id"], inv["token"], client=self)
+                await wh.edit_message(inv["message_id"], view=CardView(self, inv))
+                return True
+            except (discord.HTTPException, TypeError):
+                pass
+        log.warning("Could not edit card %s", inv["ref"])
+        return False
 
     async def mark_paid(self, inv):
         inv = self.db.update(inv["ref"], status="paid", paid_at=time.time())
         await self.refresh_message(inv)
+        text = f"{E('dot_paid')}  **{money(inv['payable'])}** received  ·  `{inv['ref']}`"
         try:
             ch = await self._channel(inv["channel_id"])
             await ch.get_partial_message(inv["message_id"]).reply(
-                f"{E('dot_paid')}  <@{inv['biller_id']}> **{money(inv['payable'])}** received",
+                f"<@{inv['biller_id']}> {text}",
                 mention_author=False, allowed_mentions=discord.AllowedMentions(users=True))
         except (discord.HTTPException, AttributeError):
-            pass
+            try:    # couldn't post in that channel, so tell the biller privately
+                await (await self.fetch_user(inv["biller_id"])).send(text)
+            except discord.HTTPException:
+                pass
 
     async def handle_email(self, uid, em):
         key = detect_method(self.db.methods(uid), em)
@@ -982,14 +1014,16 @@ bot = VexaBot()
 
 
 @bot.tree.command(name="setup", description="Set up how you get paid")
-@app_commands.guild_only()
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def setup(interaction: discord.Interaction):
     await interaction.response.send_message(view=setup_view(bot, interaction.user.id), ephemeral=True)
 
 
 @bot.tree.command(name="bill", description="Request a payment")
 @app_commands.describe(amount="Amount in USD")
-@app_commands.guild_only()
+@app_commands.allowed_installs(guilds=True, users=True)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def bill(interaction: discord.Interaction, amount: app_commands.Range[float, 0.01, 100000.0]):
     uid = interaction.user.id
     if not bot.db.methods(uid):
@@ -1001,7 +1035,7 @@ async def bill(interaction: discord.Interaction, amount: app_commands.Range[floa
     inv = bot.db.create_invoice(uid, amt, interaction.channel_id)
     await interaction.response.send_message(view=CardView(bot, inv), allowed_mentions=discord.AllowedMentions.none())
     msg = await interaction.original_response()
-    bot.db.update(inv["ref"], message_id=msg.id)
+    bot.db.update(inv["ref"], message_id=msg.id, app_id=interaction.application_id, token=interaction.token, token_at=time.time())
     tips = []
     if inv["payable"] != inv["amount"]:
         tips.append(f"Another open request already uses {money(inv['amount'])}, so this one asks for "
