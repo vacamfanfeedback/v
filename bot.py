@@ -155,7 +155,7 @@ class DB:
         self.lock = threading.Lock()
         with self.lock:
             self.c.executescript(SCHEMA)
-            for col in ("app_id INTEGER", "token TEXT", "token_at REAL"):      # added in a later version
+            for col in ("app_id INTEGER", "token TEXT", "token_at REAL", "matched_uid INTEGER"):      # added in a later version
                 try:
                     self.c.execute(f"ALTER TABLE invoices ADD COLUMN {col}")
                 except sqlite3.OperationalError:
@@ -340,6 +340,15 @@ def imap_baseline(host, user, pw):
         _logout(M)
 
 
+def imap_scan(host, user, pw, n=40):
+    """The latest n emails, for an on-demand check."""
+    M = _connect(host, user, pw)
+    try:
+        return [m for m in (_fetch(M, u) for u in _uids(M, ["ALL"])[-n:]) if m]
+    finally:
+        _logout(M)
+
+
 def imap_poll(host, user, pw, last_uid, last_uv):
     M = _connect(host, user, pw)
     try:
@@ -477,13 +486,34 @@ class CardView(discord.ui.LayoutView):
         await self.bot.refresh_message(inv)
 
     async def on_markpaid(self, interaction: discord.Interaction):
-        inv = self.bot.db.by_message(interaction.message.id)
+        bot = self.bot
+        inv = bot.db.by_message(interaction.message.id)
         if not inv or inv["status"] not in ("pending", "matching"):
             return await interaction.response.send_message("Already closed.", ephemeral=True)
         if interaction.user.id != inv["biller_id"]:
             return await interaction.response.send_message("Only the person who billed can do this.", ephemeral=True)
-        await interaction.response.defer()
-        await self.bot.mark_paid(inv)
+        if not bot.db.imap(inv["biller_id"]):          # no inbox connected, nothing to check
+            await interaction.response.defer()
+            return await bot.mark_paid(inv)
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        em, err = await bot.scan_for_payment(inv)
+        if em:
+            await bot.mark_paid(inv, email_uid=em["uid"])
+            return await interaction.followup.send(view=Panel(
+                [f"-# {E('dot_paid')}  **PAYMENT FOUND**", f"# {money(inv['payable'])}",
+                 f"Matched your email \"{em['subject'][:80]}\" and marked this paid."], accent=0x3DDC97), ephemeral=True)
+
+        async def anyway(i: discord.Interaction):
+            cur = bot.db.invoice(inv["ref"])
+            if cur["status"] in ("pending", "matching"):
+                await bot.mark_paid(cur)
+            await i.response.edit_message(view=Panel([f"-# {E('dot_paid')}  **MARKED PAID**", "Done."], accent=0x3DDC97))
+
+        why = err or "I didn't find a payment for this amount in your email yet. Emails can take a minute to arrive."
+        await interaction.followup.send(view=Panel(
+            [f"-# {E('dot_matching')}  **NOT FOUND YET**", f"# {money(inv['payable'])}", why,
+             discord.ui.ActionRow(button("Mark paid anyway", EC("check"), anyway))],
+            accent=BRAND, owner_id=inv["biller_id"]), ephemeral=True)
 
     async def on_cancel(self, interaction: discord.Interaction):
         inv = self.bot.db.by_message(interaction.message.id)
@@ -950,8 +980,8 @@ class VexaBot(discord.Client):
         log.warning("Could not edit card %s", inv["ref"])
         return False
 
-    async def mark_paid(self, inv):
-        inv = self.db.update(inv["ref"], status="paid", paid_at=time.time())
+    async def mark_paid(self, inv, email_uid=None):
+        inv = self.db.update(inv["ref"], status="paid", paid_at=time.time(), matched_uid=email_uid)
         await self.refresh_message(inv)
         text = f"{E('dot_paid')}  **{money(inv['payable'])}** received  ·  `{inv['ref']}`"
         try:
@@ -965,17 +995,41 @@ class VexaBot(discord.Client):
             except discord.HTTPException:
                 pass
 
-    async def handle_email(self, uid, em):
+    def find_match(self, uid, em, invoices):
+        """Which of these open invoices does this email pay? (None if none)."""
         key = detect_method(self.db.methods(uid), em)
         if not key or not is_incoming(em["subject"], em["body"]):
-            return
+            return None
         if em["auth"] and "dkim=pass" not in em["auth"].lower():
-            return log.warning("Ignored a %s email that failed DKIM", key)  # likely spoofed
+            log.warning("Ignored a %s email that failed DKIM", key)   # likely spoofed
+            return None
         amounts = parse_amounts(f"{em['subject']} {em['body']}")
         now = time.time()
-        for inv in self.db.active(uid):
+        for inv in invoices:
             if inv["expires"] > now and em["ts"] >= inv["created"] - 300 and Decimal(inv["payable"]) in amounts:
-                return await self.mark_paid(inv)
+                return inv
+        return None
+
+    async def handle_email(self, uid, em):
+        inv = self.find_match(uid, em, self.db.active(uid))
+        if inv:
+            await self.mark_paid(inv, email_uid=em["uid"])
+
+    async def scan_for_payment(self, inv):
+        """Look through the biller's latest emails for this invoice's payment.
+        Returns (found_email or None, error text or None)."""
+        creds = self.db.imap(inv["biller_id"])
+        try:
+            emails = await asyncio.to_thread(imap_scan, *creds)
+        except Exception as ex:
+            log.error("Inbox scan failed for %s: %s", inv["biller_id"], ex)
+            return None, "I couldn't read your email."
+        used = {r["matched_uid"] for r in self.db.all(
+            "SELECT matched_uid FROM invoices WHERE biller_id=? AND matched_uid IS NOT NULL", (inv["biller_id"],))}
+        for em in sorted(emails, key=lambda e: -e["ts"]):
+            if em["uid"] not in used and self.find_match(inv["biller_id"], em, [inv]):
+                return em, None
+        return None, None
 
     async def poll_profile(self, uid):
         async with self.sem:
